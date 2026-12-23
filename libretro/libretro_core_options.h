@@ -51,6 +51,11 @@ extern "C" {
 
 struct retro_core_option_v2_category option_cats_us[] = {
    {
+      "stereo3d",
+      "3D (Side-by-Side)",
+      "Side-by-side stereo output for alternating-frame shutter-glasses games (HyperZone hidden 3D mode)."
+   },
+   {
       "hacks",
       "Emulation Hacks",
       "Configure processor overclocking and emulation accuracy parameters affecting low-level performance and compatibility."
@@ -69,6 +74,201 @@ struct retro_core_option_v2_category option_cats_us[] = {
 };
 
 struct retro_core_option_v2_definition option_defs_us[] = {
+
+   {
+      "snes9x_3d_sbs",
+      "3D > Stereo 3D Output",
+      "Stereo 3D Output",
+      "Output left and right eye pictures side by side, routed by the game's shutter-glasses signal ($4201). 2D scenes are shown to both eyes.",
+      NULL,
+      "stereo3d",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
+      "snes9x_3d_output",
+      "3D > Output Format",
+      "Output Format",
+      "Show the left and right eye pictures side by side, or combined into one red-cyan anaglyph picture (Dubois). Swap Eyes and Stereo Shift apply to both.",
+      NULL,
+      "stereo3d",
+      {
+         { "sbs",      "Side-by-Side" },
+         { "anaglyph", "Anaglyph (Dubois red-cyan)" },
+         { NULL, NULL },
+      },
+      "sbs"
+   },
+   {
+      "snes9x_3d_60fps",
+      "3D > 60fps per Eye (HyperZone)",
+      "60fps per Eye (HyperZone)",
+      "Re-render every frame for the other eye from a savestate so both eyes update at 60fps instead of 30fps. Uses about 2x CPU.",
+      NULL,
+      "stereo3d",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
+      "snes9x_3d_shift",
+      "3D > Stereo Shift (Convergence)",
+      "Stereo Shift (Convergence)",
+      "Move the two pictures apart (+) or together (-). Plus pushes the whole scene further back, minus pulls it forward. In 256-pixel units.",
+      NULL,
+      "stereo3d",
+      {
+         { "-40", "-40 px" },
+         { "-38", "-38 px" },
+         { "-36", "-36 px" },
+         { "-34", "-34 px" },
+         { "-32", "-32 px" },
+         { "-30", "-30 px" },
+         { "-28", "-28 px" },
+         { "-26", "-26 px" },
+         { "-24", "-24 px" },
+         { "-22", "-22 px" },
+         { "-20", "-20 px" },
+         { "-18", "-18 px" },
+         { "-16", "-16 px" },
+         { "-14", "-14 px" },
+         { "-12", "-12 px" },
+         { "-10", "-10 px" },
+         { "-8", "-8 px" },
+         { "-6", "-6 px" },
+         { "-4", "-4 px" },
+         { "-2", "-2 px" },
+         { "0", "0 px" },
+         { "2", "+2 px" },
+         { "4", "+4 px" },
+         { "6", "+6 px" },
+         { "8", "+8 px" },
+         { "10", "+10 px" },
+         { "12", "+12 px" },
+         { "14", "+14 px" },
+         { "16", "+16 px" },
+         { "18", "+18 px" },
+         { "20", "+20 px" },
+         { "22", "+22 px" },
+         { "24", "+24 px" },
+         { "26", "+26 px" },
+         { "28", "+28 px" },
+         { "30", "+30 px" },
+         { "32", "+32 px" },
+         { "34", "+34 px" },
+         { "36", "+36 px" },
+         { "38", "+38 px" },
+         { "40", "+40 px" },
+         { NULL, NULL },
+      },
+      "0"
+   },
+   {
+      "snes9x_3d_strength",
+      "3D > Parallax Strength (HyperZone)",
+      "Parallax Strength (HyperZone)",
+      "Scale the game's own stereo offsets (sprites, BG scroll, Mode 7 floor/ceiling) together. 100% = original. Lower = flatter, higher = deeper. Applies immediately.",
+      NULL,
+      "stereo3d",
+      {
+         { "0", "0%" },
+         { "10", "10%" },
+         { "20", "20%" },
+         { "30", "30%" },
+         { "40", "40%" },
+         { "50", "50%" },
+         { "60", "60%" },
+         { "70", "70%" },
+         { "80", "80%" },
+         { "90", "90%" },
+         { "100", "100%" },
+         { "110", "110%" },
+         { "120", "120%" },
+         { "130", "130%" },
+         { "140", "140%" },
+         { "150", "150%" },
+         { "160", "160%" },
+         { "170", "170%" },
+         { "180", "180%" },
+         { "190", "190%" },
+         { "200", "200%" },
+         { "210", "210%" },
+         { "220", "220%" },
+         { "230", "230%" },
+         { "240", "240%" },
+         { "250", "250%" },
+         { "260", "260%" },
+         { "270", "270%" },
+         { "280", "280%" },
+         { "290", "290%" },
+         { "300", "300%" },
+         { NULL, NULL },
+      },
+      "100"
+   },
+   {
+      "snes9x_3d_reverse",
+      "3D > Default REVERSE Controls (HyperZone)",
+      "Default REVERSE Controls (HyperZone)",
+      "Start with the title menu set to REVERSE (inverted up/down) instead of NORMAL. Takes effect at power-on/reset.",
+      NULL,
+      "stereo3d",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
+      "snes9x_3d_title_swap",
+      "3D > Swap Eyes on Title (HyperZone)",
+      "Swap Eyes on Title (HyperZone)",
+      "Swap left/right only while the title screen (and logo fly-in) is shown.",
+      NULL,
+      "stereo3d",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
+      "snes9x_3d_swap",
+      "3D > Swap Eyes",
+      "Swap Eyes",
+      "Swap the left and right pictures (for cross-eyed viewing or if depth looks inverted).",
+      NULL,
+      "stereo3d",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "snes9x_3d_force",
+      "3D > Stereo Mode Always On (HyperZone)",
+      "Stereo Mode Always On (HyperZone)",
+      "Start with the hidden stereoscopic mode already unlocked (no title-screen code needed; red logo, 3D title). Entering the code turns it off again. Select toggles 3D in game and on the title. Takes effect at reset/title.",
+      NULL,
+      "stereo3d",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
 
    /* These variable names and possible values constitute an ABI with ZMZ (ZSNES Libretro player).
     * Changing "Show layer 1" is fine, but don't change "layer_1"/etc or the possible values ("Yes|No").

@@ -173,8 +173,13 @@ void S9xBuildDirectColourMaps (void)
 			DirectColourMaps[p][c] = BUILD_PIXEL(IPPU.XB[((c & 7) << 2) | ((p & 1) << 1)], IPPU.XB[((c & 0x38) >> 1) | (p & 2)], IPPU.XB[((c & 0xc0) >> 3) | (p & 4)]);
 }
 
+/* Stereo 3D: $4201 (WRIO) value latched when this frame's scan-out begins.
+   Shutter-glasses games (HyperZone) flip the controller-port I/O pins here. */
+uint8 S9xStereoFrameWRIO = 0xFF;
+
 void S9xStartScreenRefresh (void)
 {
+	S9xStereoFrameWRIO = Memory.FillRAM[0x4201];
 	if (GFX.DoInterlace)
 		GFX.DoInterlace--;
 

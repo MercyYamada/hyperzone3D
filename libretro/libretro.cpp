@@ -1,3 +1,4 @@
+#include <math.h>
 #include "libretro.h"
 #include <streams/file_stream.h>
 #include <vfs/vfs_hybrid.h>
@@ -134,9 +135,31 @@ static void extract_directory(char *buf, const char *path, size_t size)
         buf[0] = '\0';
 }
 
+static void stereo_video_hook(const void *data, unsigned w, unsigned h, size_t pitch);
+static retro_video_refresh_t frontend_video_cb = NULL;
+static bool stereo_enabled     = true;   /* snes9x_3d_sbs        */
+static bool stereo_swap        = false;  /* snes9x_3d_swap       */
+static int  stereo_shift       = 0;      /* snes9x_3d_shift (px) */
+static bool stereo_60fps       = true;   /* snes9x_3d_60fps      */
+static bool stereo_force_flag  = true;   /* snes9x_3d_force      */
+static bool stereo_reverse     = true;   /* snes9x_3d_reverse    */
+static int  stereo_strength    = 100;    /* snes9x_3d_strength % */
+static bool stereo_title_swap  = true;   /* snes9x_3d_title_swap */
+static bool stereo_anaglyph    = false;  /* snes9x_3d_output: false=side-by-side, true=Dubois red-cyan */
+static void stereo_apply_rom_patches(void);
+static bool stereo_is_hyperzone = false;
+static bool stereo_captured = false;
+static void stereo_apply_force_flag(bool runtime_change);
+static void stereo_arm_force_flag(void);
+static void stereo_tick_force_flag(void);
+static void stereo_invalidate_60(void);
+static void stereo_fixup_title_bit(void);
+static bool hz_orig_saved = false;
+
 void retro_set_video_refresh(retro_video_refresh_t cb)
 {
-    video_cb = cb;
+    frontend_video_cb = cb;
+    video_cb = stereo_enabled ? stereo_video_hook : cb;
 }
 
 void retro_set_audio_sample(retro_audio_sample_t cb)
@@ -605,6 +628,86 @@ static void update_variables(void)
         {
             crop_overscan_mode = newval;
             g_geometry_update = true;
+        }
+    }
+
+
+    /* ---- Stereo 3D ---- */
+    var.key = "snes9x_3d_sbs";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+        bool newval = strcmp(var.value, "enabled") == 0;
+        if (newval != stereo_enabled)
+        {
+            stereo_enabled = newval;
+            g_geometry_update = true;
+        }
+    }
+    video_cb = stereo_enabled ? stereo_video_hook : frontend_video_cb;
+
+    var.key = "snes9x_3d_output";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+        bool newval = strcmp(var.value, "anaglyph") == 0;
+        if (newval != stereo_anaglyph)
+        {
+            stereo_anaglyph = newval;
+            g_geometry_update = true;
+        }
+    }
+
+    var.key = "snes9x_3d_swap";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        stereo_swap = strcmp(var.value, "enabled") == 0;
+
+    var.key = "snes9x_3d_shift";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        stereo_shift = atoi(var.value);
+
+    var.key = "snes9x_3d_60fps";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        stereo_60fps = strcmp(var.value, "enabled") == 0;
+
+    var.key = "snes9x_3d_strength";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+        int newval = atoi(var.value);
+        if (newval != stereo_strength)
+        {
+            stereo_strength = newval;
+            if (rom_loaded)
+                stereo_apply_rom_patches();
+        }
+    }
+
+    var.key = "snes9x_3d_title_swap";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+        stereo_title_swap = strcmp(var.value, "enabled") == 0;
+
+    var.key = "snes9x_3d_reverse";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+        bool newval = strcmp(var.value, "enabled") == 0;
+        if (newval != stereo_reverse)
+        {
+            stereo_reverse = newval;
+            if (rom_loaded && stereo_is_hyperzone)
+            {
+                stereo_apply_rom_patches();
+                Memory.RAM[0x1903] = stereo_reverse ? 0 : 1;
+            }
+        }
+    }
+
+    var.key = "snes9x_3d_force";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+        bool newval = strcmp(var.value, "enabled") == 0;
+        if (newval != stereo_force_flag)
+        {
+            stereo_force_flag = newval;
+            if (rom_loaded)
+                stereo_apply_force_flag(true);
         }
     }
 
@@ -1092,11 +1195,493 @@ static void audio_upload_samples(void)
     audio_batch_cb(src, (size_t)(count >> 1));
 }
 
+
+/* ======================================================================
+   Stereo 3D (side-by-side) for alternating-frame shutter-glasses games.
+   Target: HyperZone (HAL, 1991) hidden stereoscopic mode.
+
+   The game alternates left/right views every frame and drives the
+   controller-port I/O pins ($4201 WRIO bits 6/7) for shutter glasses:
+     WRIO=$00 -> left eye, WRIO=$C0 -> right eye (measured from parallax).
+   Each rendered frame is routed to the eye that WRIO named when its
+   scan-out began, and the frontend receives one W*2 side-by-side frame.
+
+   60fps mode: the frame is additionally re-rendered from a savestate with
+   the game's eye phase ($7E13B9 bit1) flipped, so both eyes get a fresh
+   image every frame of the same game moment.
+   ====================================================================== */
+extern uint8 S9xStereoFrameWRIO;
+
+
+#define STEREO_MAX_W 1024
+#define STEREO_MAX_H 512
+static uint16 *eye_buf[2]   = { NULL, NULL };
+static unsigned eye_w[2]    = { 0, 0 };
+static unsigned eye_h[2]    = { 0, 0 };
+static uint16 *sbs_buf      = NULL;
+static uint16 *ana_buf      = NULL;   /* anaglyph output */
+static unsigned sbs_last_w = 512, sbs_last_h = 224;
+static int  stereo_force_target = -1;    /* -1: decide by WRIO, 0/1: forced eye   */
+static int  stereo_last_eye = -1;
+static int  stereo_same_eye_run = 0;     /* consecutive frames with the same eye */
+static int  stereo_captured_eye = -1;
+
+static uint8 *stereo_state[3] = { NULL, NULL, NULL };
+static size_t stereo_state_size = 0;
+
+static bool stereo_paused = false;
+static uint8 stereo_phase_at_start = 0;   /* $13B9 when the current frame's emulation began */
+
+static void stereo_alloc(void)
+{
+    if (!eye_buf[0])
+    {
+        for (int i = 0; i < 2; i++)
+            eye_buf[i] = (uint16 *) calloc(STEREO_MAX_W * STEREO_MAX_H, sizeof(uint16));
+        sbs_buf = (uint16 *) calloc(STEREO_MAX_W * 2 * STEREO_MAX_H, sizeof(uint16));
+    }
+}
+
+static void stereo_free(void)
+{
+    for (int i = 0; i < 2; i++)
+    {
+        free(eye_buf[i]); eye_buf[i] = NULL;
+    }
+    for (int i = 0; i < 3; i++)
+    {
+        free(stereo_state[i]); stereo_state[i] = NULL;
+    }
+    free(sbs_buf); sbs_buf = NULL;
+    free(ana_buf); ana_buf = NULL;
+
+    stereo_state_size = 0;
+}
+
+static void stereo_copy_eye(int eye, const void *data, unsigned w, unsigned h, size_t pitch)
+{
+    if (w > STEREO_MAX_W) w = STEREO_MAX_W;
+    if (h > STEREO_MAX_H) h = STEREO_MAX_H;
+    for (unsigned y = 0; y < h; y++)
+        memcpy(eye_buf[eye] + y * STEREO_MAX_W, (const uint8 *) data + y * pitch, w * sizeof(uint16));
+    eye_w[eye] = w;
+    eye_h[eye] = h;
+}
+
+/* HyperZone with 3D running: flag $13B7 set and in-game 3D bit $13B9.2 on.
+   While paused the game stops alternating the eye, so the frozen picture
+   only refreshes one eye; the other keeps its last (same-moment) picture. */
+static bool stereo_hz_3d_active(void)
+{
+    return stereo_is_hyperzone && Memory.RAM[0x13B7] && (Memory.RAM[0x13B9] & 0x04);
+}
+
+/* Title screen (incl. logo fly-in): title task running ($1CF6 = $01CB) and
+   game loop not running ($0AC5 = $FFFF). */
+static bool stereo_hz_on_title(void)
+{
+    return stereo_is_hyperzone && Memory.RAM[0x1CF6] == 0xCB && Memory.RAM[0x1CF7] == 0x01 &&
+           Memory.RAM[0x0AC5] == 0xFF && Memory.RAM[0x0AC6] == 0xFF;
+}
+
+/* Installed as video_cb while side-by-side output is on. */
+static void stereo_video_hook(const void *data, unsigned w, unsigned h, size_t pitch)
+{
+    if (!data || stereo_force_target == -2)
+        return;
+
+    stereo_alloc();
+
+    /* HyperZone paused: START is checked right after the NMI, before the
+       main loop flips the eye phase ($13B9 bit1), so a paused frame is one in
+       which the phase did not change. Its far background (BG2, scrolled
+       from a mid-frame IRQ that expects the flip) comes out mirrored, so
+       such frames are dropped and the last good pair stays on screen. */
+    if (stereo_hz_3d_active() &&
+        ((Memory.RAM[0x13B9] ^ stereo_phase_at_start) & 0x02) == 0)
+    {
+        stereo_paused = true;
+        stereo_captured_eye = (S9xStereoFrameWRIO & 0xC0) ? 1 : 0;
+        if (stereo_force_target >= 0)
+            stereo_captured_eye = stereo_force_target ^ 1;
+        stereo_captured = true;
+        return;
+    }
+    stereo_paused = false;
+
+    int eye;
+    bool mono = false;
+
+    if (stereo_force_target >= 0)
+        eye = stereo_force_target;
+    else
+    {
+        eye = (S9xStereoFrameWRIO & 0xC0) ? 1 : 0;
+
+        /* The game only alternates the pins while 3D is active; a pin that
+           stays put means a normal 2D picture, which goes to both eyes. */
+        if (eye == stereo_last_eye)
+            stereo_same_eye_run++;
+        else
+            stereo_same_eye_run = 0;
+        stereo_last_eye = eye;
+        if (stereo_same_eye_run >= 2 && !stereo_hz_3d_active())
+            mono = true;
+
+
+    }
+
+    if (mono)
+    {
+        stereo_copy_eye(0, data, w, h, pitch);
+        stereo_copy_eye(1, data, w, h, pitch);
+    }
+    else
+    {
+        stereo_copy_eye(eye, data, w, h, pitch);
+        /* resolution change: don't pair frames of different sizes */
+        if (eye_w[eye ^ 1] != w || eye_h[eye ^ 1] != h)
+            stereo_copy_eye(eye ^ 1, data, w, h, pitch);
+    }
+
+    stereo_captured_eye = mono ? -1 : eye;
+    stereo_captured = true;
+}
+
+/* Copy one eye into its half of the SBS frame, shifted horizontally by dx. */
+static void stereo_blit_half(uint16 *dst, unsigned dst_pitch_px, const uint16 *src, unsigned w, unsigned h, int dx)
+{
+    for (unsigned y = 0; y < h; y++)
+    {
+        uint16 *d = dst + y * dst_pitch_px;
+        const uint16 *s = src + y * STEREO_MAX_W;
+        if (dx >= (int) w || -dx >= (int) w)
+        {
+            memset(d, 0, w * sizeof(uint16));
+            continue;
+        }
+        if (dx >= 0)
+        {
+            memset(d, 0, dx * sizeof(uint16));
+            memcpy(d + dx, s, (w - dx) * sizeof(uint16));
+        }
+        else
+        {
+            memcpy(d, s - dx, (w + dx) * sizeof(uint16));
+            memset(d + w + dx, 0, (-dx) * sizeof(uint16));
+        }
+    }
+}
+
+/* ---- Anaglyph (Dubois red-cyan), same method as fceumm3D ----
+   Least-squares red-cyan matrices by Eric Dubois, applied in linear light
+   (gamma 2.2) with 12-bit fixed point. Rows: output R,G,B; columns: input R,G,B. */
+static const int ana_dub_l[3][3] =
+{
+    {  1868,  2050,   722 },
+    {  -164,  -155,   -65 },
+    {   -62,   -84,   -22 },
+};
+static const int ana_dub_r[3][3] =
+{
+    {  -178,  -360,    -6 },
+    {  1550,  3005,   -76 },
+    {  -296,  -463,  5023 },
+};
+static uint16 ana_lin[256];    /* 8-bit gamma value -> linear 0..4095 */
+static uint8  ana_enc[4096];   /* linear 0..4095 -> 8-bit gamma value */
+static bool   ana_lut_ok = false;
+
+static inline void ana_unpack565(uint16 p, int *c)
+{
+    unsigned r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+    c[0] = ana_lin[(r << 3) | (r >> 2)];
+    c[1] = ana_lin[(g << 2) | (g >> 4)];
+    c[2] = ana_lin[(b << 3) | (b >> 2)];
+}
+
+static void ana_row(uint16 *dst, const uint16 *l, const uint16 *r, unsigned w)
+{
+    if (!ana_lut_ok)
+    {
+        for (int i = 0; i < 256; i++)
+            ana_lin[i] = (uint16) (pow(i / 255.0, 2.2) * 4095.0 + 0.5);
+        for (int i = 0; i < 4096; i++)
+            ana_enc[i] = (uint8) (pow(i / 4095.0, 1.0 / 2.2) * 255.0 + 0.5);
+        ana_lut_ok = true;
+    }
+    for (unsigned x = 0; x < w; x++)
+    {
+        int li[3], ri[3], o[3];
+        ana_unpack565(l[x], li);
+        ana_unpack565(r[x], ri);
+        for (int c = 0; c < 3; c++)
+        {
+            int v = (ana_dub_l[c][0] * li[0] + ana_dub_l[c][1] * li[1] + ana_dub_l[c][2] * li[2] +
+                     ana_dub_r[c][0] * ri[0] + ana_dub_r[c][1] * ri[1] + ana_dub_r[c][2] * ri[2]) >> 12;
+            o[c] = ana_enc[v < 0 ? 0 : (v > 4095 ? 4095 : v)];
+        }
+        dst[x] = (uint16) (((o[0] >> 3) << 11) | ((o[1] >> 2) << 5) | (o[2] >> 3));
+    }
+}
+
+static void stereo_present(void)
+{
+    if (!frontend_video_cb)
+        return;
+
+    if (!stereo_captured || !eye_buf[0])
+    {
+        unsigned dw = stereo_anaglyph ? sbs_last_w / 2 : sbs_last_w;
+        frontend_video_cb(NULL, dw, sbs_last_h, dw * sizeof(uint16));
+        return;
+    }
+
+    unsigned w = eye_w[0], h = eye_h[0];
+    unsigned ow = w * 2;
+
+    /* shift is given in 256-wide pixels; scale for hi-res frames */
+    int shift = stereo_shift * (int) w / 256;
+    int dl = -(shift / 2);
+    int dr = shift - shift / 2;
+
+    bool swap = stereo_swap;
+    if (stereo_title_swap && stereo_hz_on_title())
+        swap = !swap;
+    int left  = swap ? 1 : 0;
+    int right = left ^ 1;
+
+    stereo_blit_half(sbs_buf,     ow, eye_buf[left],  w, h, dl);
+    stereo_blit_half(sbs_buf + w, ow, eye_buf[right], w, h, dr);
+
+    sbs_last_w = ow;
+    sbs_last_h = h;
+
+    if (stereo_anaglyph)
+    {
+        /* left/right halves (already shifted) -> one red-cyan picture */
+        if (!ana_buf)
+            ana_buf = (uint16 *) calloc(STEREO_MAX_W * STEREO_MAX_H, sizeof(uint16));
+        for (unsigned y = 0; y < h; y++)
+            ana_row(ana_buf + y * w, sbs_buf + y * ow, sbs_buf + y * ow + w, w);
+        frontend_video_cb(ana_buf, w, h, w * sizeof(uint16));
+        return;
+    }
+
+    frontend_video_cb(sbs_buf, ow, h, ow * sizeof(uint16));
+}
+
+/* HyperZone (Japan) signature: reset code "STZ $13B7 / STZ $13B9" and the
+   NMI's "LDA $13B7 / BEQ / LDA $13B9 / LSR / TAX / LDA $008545,X / STA $4201". */
+static bool stereo_detect_hyperzone(void)
+{
+    static const uint8 reset_sig[] = { 0x9C, 0xB7, 0x13, 0x9C, 0xB9, 0x13 };
+    static const uint8 nmi_sig[]   = { 0xAD, 0xB7, 0x13, 0xF0, 0x0C, 0xAD, 0xB9, 0x13, 0x4A, 0xAA,
+                                       0xBF, 0x45, 0x85, 0x00, 0x8D, 0x01, 0x42 };
+    if (Memory.CalculatedSize < 0x1000)
+        return false;
+    return !memcmp(Memory.ROM + 0x1D, reset_sig, sizeof(reset_sig)) &&
+           !memcmp(Memory.ROM + 0x4D9, nmi_sig, sizeof(nmi_sig));
+}
+
+/* Step 4: the hidden code just toggles $7E13B7 between 0 and 1 (and turns
+   the title red). Shortly after power-on/reset - once the game's own reset
+   code has cleared it - set it to 1 as if the code had been entered.
+   Entering the code again still turns it off; Select toggles 3D in game. */
+static int stereo_force_countdown = 0;
+
+static void stereo_arm_force_flag(void)
+{
+    stereo_force_countdown = 10;
+}
+
+static void stereo_tick_force_flag(void)
+{
+    if (stereo_force_countdown > 0 && --stereo_force_countdown == 0 &&
+        stereo_force_flag && stereo_is_hyperzone)
+    {
+        Memory.RAM[0x13B7] = 1;
+        Memory.RAM[0x13B8] = 0;
+    }
+}
+
+static void stereo_apply_force_flag(bool runtime_change)
+{
+    if (!stereo_is_hyperzone)
+        return;
+    stereo_apply_rom_patches();
+    if (!runtime_change)
+        return;
+    Memory.RAM[0x13B7] = stereo_force_flag ? 1 : 0;
+    Memory.RAM[0x13B8] = 0;
+}
+
+/* ---- HyperZone ROM patches (applied to the loaded image, never to the file) ----
+
+   Title 3D: the title/attract scripts store $0000 to $13B9 (script op $16 at
+   01:C667 and 01:C78B). Storing $0004 instead starts the title with the
+   in-game 3D bit set, as if Select had been pressed there.
+
+   REVERSE default: the reset code does "LDA #$0001 / STA $1903"
+   (1 = NORMAL, 0 = REVERSE).
+
+   Parallax strength: every per-eye offset in the game comes from small ROM
+   tables indexed by $13B9 (entries 4 and 6 are the two eyes):
+     00:8644  BG1 H-scroll add          (+3 / -3)
+     00:8E52  Mode 7 centre X add       (-2 / +2)  -> depth-dependent floor/ceiling
+     00:8EE0  BG2 H-scroll add          (-6 / +6)
+     06:963F / 06:9E3F  sprite screen-centre X per depth (128 -/+ 0..10)
+   They are all scaled by the same percentage. */
+#define HZ_TITLE_SCRIPT_1   0xC66B
+#define HZ_TITLE_SCRIPT_2   0xC78F
+#define HZ_RESET_1903       0x0006
+#define HZ_BG1_TBL          0x0644
+#define HZ_M7X_TBL          0x0E52
+#define HZ_BG2_TBL          0x0EE0
+#define HZ_SPR_TBL_A        (6 * 0x8000 + 0x163F)
+#define HZ_SPR_TBL_B        (6 * 0x8000 + 0x1E3F)
+
+static int16 hz_orig_small[3][2];        /* [table][eye] */
+static int16 hz_orig_spr[2][1024];
+
+static int16 rd16(uint32 o) { return (int16) (Memory.ROM[o] | (Memory.ROM[o + 1] << 8)); }
+static void  wr16(uint32 o, int v) { Memory.ROM[o] = (uint8) v; Memory.ROM[o + 1] = (uint8) (v >> 8); }
+
+static int stereo_scale(int v)
+{
+    /* symmetric rounding so both eyes stay mirror images */
+    int p = v * stereo_strength;
+    return p >= 0 ? (p + 50) / 100 : -((-p + 50) / 100);
+}
+
+static void stereo_apply_rom_patches(void)
+{
+    if (!stereo_is_hyperzone)
+        return;
+
+    static const uint32 small_tbl[3] = { HZ_BG1_TBL, HZ_M7X_TBL, HZ_BG2_TBL };
+    if (!hz_orig_saved)
+    {
+        for (int t = 0; t < 3; t++)
+            for (int e = 0; e < 2; e++)
+                hz_orig_small[t][e] = rd16(small_tbl[t] + 4 + e * 2);
+        for (int i = 0; i < 1024; i++)
+        {
+            hz_orig_spr[0][i] = rd16(HZ_SPR_TBL_A + i * 2);
+            hz_orig_spr[1][i] = rd16(HZ_SPR_TBL_B + i * 2);
+        }
+        hz_orig_saved = true;
+    }
+
+    uint8 title = stereo_force_flag ? 0x04 : 0x00;
+    Memory.ROM[HZ_TITLE_SCRIPT_1] = title;
+    Memory.ROM[HZ_TITLE_SCRIPT_2] = title;
+
+    Memory.ROM[HZ_RESET_1903] = stereo_reverse ? 0x00 : 0x01;
+
+    for (int t = 0; t < 3; t++)
+        for (int e = 0; e < 2; e++)
+            wr16(small_tbl[t] + 4 + e * 2, stereo_scale(hz_orig_small[t][e]));
+    for (int i = 0; i < 1024; i++)
+    {
+        wr16(HZ_SPR_TBL_A + i * 2, 128 + stereo_scale(hz_orig_spr[0][i] - 128));
+        wr16(HZ_SPR_TBL_B + i * 2, 128 + stereo_scale(hz_orig_spr[1][i] - 128));
+    }
+}
+
+/* Title starts with the 3D bit set; if the flag was turned off again with the
+   hidden code, drop the bit so the title doesn't wobble without a signal. */
+static void stereo_fixup_title_bit(void)
+{
+    if (stereo_is_hyperzone && stereo_force_flag &&
+        Memory.RAM[0x13B7] == 0 && (Memory.RAM[0x13B9] & 0x04))
+        Memory.RAM[0x13B9] &= ~0x04;
+}
+
+/* Run one frame, giving both eyes a fresh picture of the same game moment.
+
+   The eye a frame shows is decided by $13B9 bit1 in two places: the main
+   loop builds the sprite list one frame ahead with it, and the NMI sets the
+   BG scroll with it. To get a fully consistent other-eye picture of frame k,
+   the shadow run starts from S(k-1) with the phase flipped and runs two
+   frames, keeping only the second picture. Game logic does not depend on
+   the phase, so the shadow lands on the same game moment as the real run. */
+static int stereo_state_prev_ok = 0;   /* slot 0 holds S(k-1) of this timeline */
+
+static void stereo_invalidate_60(void)
+{
+    stereo_state_prev_ok = 0;
+}
+
+static void stereo_run_frame_60(void)
+{
+    size_t size = S9xFreezeSize();
+    if (size != stereo_state_size)
+    {
+        for (int i = 0; i < 3; i++)
+            stereo_state[i] = (uint8 *) realloc(stereo_state[i], size);
+        stereo_state_size = size;
+        stereo_state_prev_ok = 0;
+    }
+
+    bool8 saved_fast = Settings.FastSavestates;
+    Settings.FastSavestates = TRUE;
+
+    uint8 *s_prev = stereo_state[0];   /* S(k-1) */
+    uint8 *s_cur  = stereo_state[1];   /* S(k)   */
+    uint8 *s_next = stereo_state[2];   /* S(k+1) */
+
+    S9xFreezeGameMem(s_cur, size);
+
+    stereo_force_target = -1;
+    stereo_phase_at_start = Memory.RAM[0x13B9];
+    S9xMainLoop();                                 /* real frame k -> eye e */
+    audio_upload_samples();
+    int natural_eye = stereo_captured_eye;
+
+    static int prev_natural_eye = -1;
+    bool eye_advanced = natural_eye != prev_natural_eye;
+    prev_natural_eye = natural_eye;
+
+    if (natural_eye >= 0 && stereo_state_prev_ok && eye_advanced)
+    {
+        int saved_last_eye = stereo_last_eye;
+        int saved_run      = stereo_same_eye_run;
+        int dummy;
+
+        S9xFreezeGameMem(s_next, size);
+        S9xUnfreezeGameMem(s_prev, size);
+
+        Memory.RAM[0x13B9] ^= 0x02;                /* swap the eye phase */
+        stereo_force_target = -2;                  /* frame k-1': discard */
+        stereo_phase_at_start = Memory.RAM[0x13B9];
+        S9xMainLoop();
+        S9xDrainAudio(&dummy);
+        stereo_force_target = natural_eye ^ 1;     /* frame k': other eye */
+        stereo_phase_at_start = Memory.RAM[0x13B9];
+        S9xMainLoop();
+        S9xDrainAudio(&dummy);
+        stereo_force_target = -1;
+
+        S9xUnfreezeGameMem(s_next, size);
+        stereo_last_eye    = saved_last_eye;
+        stereo_same_eye_run = saved_run;
+        stereo_captured_eye = natural_eye;
+    }
+
+    /* rotate: S(k) becomes next call's S(k-1) */
+    stereo_state[0] = s_cur;
+    stereo_state[1] = s_prev;
+    stereo_state_prev_ok = 1;
+
+    Settings.FastSavestates = saved_fast;
+}
+
 void retro_get_system_info(struct retro_system_info *info)
 {
     memset(info,0,sizeof(retro_system_info));
 
-    info->library_name = "Snes9x";
+    info->library_name = "Snes9x 3D";
 #ifndef GIT_VERSION
 #define GIT_VERSION ""
 #endif
@@ -1159,10 +1744,16 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 
     info->geometry.base_width = width;
     info->geometry.base_height = height;
-    info->geometry.max_width = MAX_SNES_WIDTH_NTSC > MAX_SNES_WIDTH_4X
-                                   ? MAX_SNES_WIDTH_NTSC : MAX_SNES_WIDTH_4X;
+    info->geometry.max_width = (MAX_SNES_WIDTH_NTSC > MAX_SNES_WIDTH_4X
+                                   ? MAX_SNES_WIDTH_NTSC : MAX_SNES_WIDTH_4X) * 2;
     info->geometry.max_height = MAX_SNES_HEIGHT;
     info->geometry.aspect_ratio = get_aspect_ratio(width, height);
+    if (stereo_enabled && !stereo_anaglyph)
+    {
+        /* side-by-side: two full pictures next to each other */
+        info->geometry.base_width   = width * 2;
+        info->geometry.aspect_ratio = info->geometry.aspect_ratio * 2.0f;
+    }
     /* What the core actually emits: the DSP's own rate, or the enhanced
        44.1 kHz cadence when the MSU-1 path is upsampling. */
     info->timing.sample_rate = msu1_enhanced_active()
@@ -1185,6 +1776,8 @@ void retro_reset()
     reset_button_cache();
     update_overclock(false);
     S9xSoftReset();
+    stereo_arm_force_flag();
+    stereo_invalidate_60();
 }
 
 static unsigned snes_devices[8];
@@ -1553,6 +2146,13 @@ bool retro_load_game(const struct retro_game_info *game)
         }
 
         g_geometry_update = true;
+
+        stereo_is_hyperzone = stereo_detect_hyperzone();
+        if (log_cb)
+            log_cb(RETRO_LOG_INFO, "[3D] HyperZone stereo support: %s\n", stereo_is_hyperzone ? "yes" : "no");
+        hz_orig_saved = false;
+        stereo_apply_rom_patches();
+        stereo_arm_force_flag();
 
         if (randomize_memory)
         {
@@ -2317,9 +2917,24 @@ void retro_run()
 
     poll_cb();
     report_buttons();
-    S9xMainLoop();
 
-    audio_upload_samples();
+    stereo_captured = false;
+    if (stereo_enabled && stereo_60fps && stereo_is_hyperzone &&
+        (Memory.RAM[0x13B9] & 0x04) && IPPU.RenderThisFrame && !Settings.HardDisableAudio)
+        stereo_run_frame_60();
+    else
+    {
+        stereo_invalidate_60();
+        stereo_phase_at_start = Memory.RAM[0x13B9];
+        S9xMainLoop();
+        audio_upload_samples();
+    }
+
+    stereo_tick_force_flag();
+    stereo_fixup_title_bit();
+
+    if (stereo_enabled)
+        stereo_present();
 }
 
 void retro_deinit()
@@ -2331,6 +2946,7 @@ void retro_deinit()
 
     free(screen_buffer);
     free(ntsc_screen_buffer);
+    stereo_free();
 
     libretro_supports_option_categories = false;
     libretro_supports_bitmasks = false;
@@ -2455,6 +3071,7 @@ bool retro_serialize(void *data, size_t size)
 bool retro_unserialize(const void* data, size_t size)
 {
     reset_button_cache();
+    stereo_invalidate_60();
 
     Settings.FastSavestates = savestate_wants_fast_path();
 
